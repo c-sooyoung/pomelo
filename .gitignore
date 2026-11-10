@@ -2,6 +2,7 @@
 *.hdf5
 *.raw
 *.ipynb
+data
 data/
 notebooks/
 
