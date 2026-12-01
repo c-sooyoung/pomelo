@@ -6,6 +6,7 @@ import h5py
 from scipy.io import loadmat, savemat
 import numpy as np
 from numpy.typing import DTypeLike
+from matplotlib import pyplot as plt
 import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset
@@ -17,18 +18,27 @@ class CBEDDataset(Dataset[torch.Tensor]):
     Data has shape ``(scan_y, scan_x, detector_y, detector_x)``. Experiment
     parameters are deliberately excluded from the dataset's attributes.
     Input is assumed to be 4D with no empty or singleton dimensions.
+
+    Input are intensities. Set ``amplitude=True`` to store their square
+    roots instead, clamping negative intensities to zero without modifying
+    the input. ``cbed`` and indexed patterns expose the stored values;
+    measurements, plots, and saved files use intensities in either mode.
     """
 
+    # torch.Dataset essentials
     def __init__(
-        self, cbed: np.ndarray | torch.Tensor, *, axes: Sequence[int] | None = None
+        self,
+        cbed: np.ndarray | torch.Tensor,
+        amplitude: bool = False,
     ) -> None:
         # Normalize NumPy byte order/dtype before crossing into PyTorch.
         if isinstance(cbed, np.ndarray):
             cbed = np.asarray(cbed, dtype=np.float32)
         cbed = torch.as_tensor(cbed, dtype=torch.float32)
-        if axes is not None:
-            cbed = cbed.permute(*axes)
+        if amplitude:
+            cbed = cbed.clamp_min_(0).sqrt_()
         self.cbed = cbed
+        self.is_amplitude = amplitude
 
     def __len__(self) -> int:
         """Return the number of scan positions."""
@@ -41,16 +51,18 @@ class CBEDDataset(Dataset[torch.Tensor]):
         scan_y, scan_x = divmod(index, self.cbed.shape[1])
         return self.cbed[scan_y, scan_x]
 
+
+    # I/O
     @classmethod
-    def from_file(
-        cls,
-        path: str | PathLike[str],
-        format: str | None = None,
+    def from_file(cls, path: str, format: str | None = None,
+        # .hdf5, .mat parameters
         key: str | None = None,
+        # .raw parameters
         shape: Sequence[int] | None = None,
         dtype: DTypeLike = np.float32,
         offset: int = 0,
-        axes: Sequence[int] | None = None,
+        # class parameters
+        amplitude: bool = False,
     ) -> "CBEDDataset":
         """Load a raw binary, HDF5, MATLAB, or PyTorch tensor file into memory.
 
@@ -69,6 +81,10 @@ class CBEDDataset(Dataset[torch.Tensor]):
 
         ``axes`` follows ``numpy.transpose`` and maps source axes to
         (scan_y, scan_x, detector_y, detector_x).
+
+        Set ``amplitude=True`` to store the square root of the loaded
+        intensities, clamping negative values to zero. Files written by
+        ``save_as`` contain intensities regardless of the storage mode.
         """
         def _from_raw() -> np.ndarray:
             if shape is None:
@@ -97,23 +113,18 @@ class CBEDDataset(Dataset[torch.Tensor]):
         except KeyError:
             raise ValueError(f"unsupported file type: {format!r}") from None
 
-        return cls(loader(), axes=axes)
+        return cls(loader(), amplitude=amplitude)
 
-    def save_as(
-        self,
-        path: str | PathLike[str],
-        *,
-        format: Literal["pt", "mat", "hdf5"],
-        key: str = "cbed",
-    ) -> None:
-        """Save the current tensor, preserving its axis order and float32 dtype.
+    def save_as(self, path: str, format: Literal["torch", "mat", "hdf5"], key: str = "cbed") -> None:
+        """Save intensities, preserving the current axis order and float32 dtype.
 
-        PT files contain a detached CPU tensor. MAT/HDF5 files contain a
+        TORCH files contain a detached CPU tensor. MAT/HDF5 files contain a
         numeric array at ``key`` (default 'cbed'); HDF5 keys may include group
         paths. Existing files are overwritten. The dataset is unchanged.
+        Amplitude storage is squared before saving, so files can be reloaded
+        in either storage mode without requiring representation metadata.
         """
         def _to_pt() -> None:
-            # Avoid serializing unused source storage when cbed is a view.
             torch.save(data.clone(memory_format=torch.contiguous_format), path)
 
         def _to_mat() -> None:
@@ -123,100 +134,49 @@ class CBEDDataset(Dataset[torch.Tensor]):
             with h5py.File(path, "w") as handle:
                 handle.create_dataset(key, data=data.numpy())
 
-        savers = {"pt": _to_pt, "mat": _to_mat, "hdf5": _to_hdf5}
+        savers = {"torch": _to_pt, "mat": _to_mat, "hdf5": _to_hdf5}
         try:
             saver = savers[format]
         except KeyError:
             raise ValueError(f"unsupported file type: {format!r}") from None
         data = self.cbed.detach().cpu()
+        if self.is_amplitude:
+            data = data.square()
         saver()
+        print(f"Saved CBED dataset to {path}, format .{key}")
+
+    # Basic tensor operations
+    def permute(self, *axes: int) -> None:
+        self.cbed = self.cbed.permute(*axes)
 
     def clamp(self) -> None:
-        """Replace negative intensities with zero in place, without copying."""
         self.cbed.clamp_(min=0)
 
-    def show(
-        self,
-        index: int | None = None,
-        log: bool = False,
-        ax=None,
-        **imshow_kwargs
-    ):
-        """Display a scan pattern, or its scan average when ``index=None``.
+    # Microscopy-specific operations
+    def to_amplitude(self):
+        if self.is_amplitude:
+            print("Already stored as amplitude")
+        else:
+            self.cbed = self.cbed.clamp_min_(0).sqrt_()
+            self.is_amplitude = True
 
-        Return the Matplotlib axes for customization. Pass ``ax`` to draw on
-        existing axes; otherwise create a figure and call ``pyplot.show``.
-        Set ``log=True`` for logarithmic color normalization; zero and
-        negative intensities are masked. At least one finite positive value
-        is required. ``vmin`` and ``vmax`` set the log intensity limits.
-        Additional keyword arguments are passed to ``imshow``.
-        """
-        import matplotlib.pyplot as plt
+    def to_intensity(self):
+        if self.is_amplitude:
+            self.cbed = self.cbed.square_()
+            self.is_amplitude = False
+        else:
+            print("Already stored as intensity")
 
-        pattern = self.cbed.mean(dim=(0, 1)) if index is None else self[index]
-        if log:
-            from matplotlib.colors import LogNorm
+    def find_center(self) -> tuple[int, int]: return (0, 0)
 
-            if "norm" in imshow_kwargs:
-                raise ValueError("log cannot be combined with norm")
-            if not torch.any(torch.isfinite(pattern) & (pattern > 0)):
-                raise ValueError("log scale requires at least one finite positive intensity")
-            imshow_kwargs["norm"] = LogNorm(
-                vmin=imshow_kwargs.pop("vmin", None),
-                vmax=imshow_kwargs.pop("vmax", None),
-            )
-        created_axes = ax is None
-        if created_axes:
-            _, ax = plt.subplots()
-        imshow_kwargs.setdefault("cmap", "gray")
-        ax.imshow(pattern.detach().cpu().numpy(), **imshow_kwargs)
-        if created_axes:
-            plt.show()
-        return ax
+    def bright_field_radius(self): pass
 
-    def find_center(self) -> tuple[float, float]:
-        """Return the intensity-weighted (kx, ky) centroid without mutation.
 
-        Use the scan-averaged pattern as weights, accumulating in float64.
-        Weights must be finite and non-negative with positive total intensity.
-        Coordinates are fractional zero-based detector pixel positions.
-        """
-        height, width = self.cbed.shape[-2:]
-        weights = self.cbed.mean(dim=(0, 1), dtype=torch.float64)
-        if not torch.isfinite(weights).all() or (weights < 0).any():
-            raise ValueError("centroid requires finite non-negative intensities")
-        total = weights.sum()
-        if total <= 0:
-            raise ValueError("centroid requires positive total intensity")
-        x = torch.arange(width, dtype=weights.dtype, device=weights.device)
-        y = torch.arange(height, dtype=weights.dtype, device=weights.device)
-        kx = torch.dot(weights.sum(dim=0), x) / total
-        ky = torch.dot(weights.sum(dim=1), y) / total
-        return kx.item(), ky.item()
 
-    def center(self, kx: float | None = None, ky: float | None = None) -> None:
-        """Center every pattern on detector pixel (kx, ky), in place.
 
-        Fill any omitted coordinate from ``find_center()``. Keep the largest
-        odd-sized square symmetric about the nearest pixel, discarding edges
-        without wrapping. Fractional coordinates are rounded to the nearest
-        integer, with half pixels rounded up. The selected pixel becomes the
-        exact middle pixel.
-        Replace this dataset's tensor with an independent, contiguous crop.
-        Return None.
-        """
-        height, width = self.cbed.shape[-2:]
-        if kx is None or ky is None:
-            found_kx, found_ky = self.find_center()
-            kx = found_kx if kx is None else kx
-            ky = found_ky if ky is None else ky
-        if not (0 <= kx <= width - 1 and 0 <= ky <= height - 1):
-            raise ValueError("center coordinates must lie inside the detector")
-        kx, ky = int(kx + 0.5), int(ky + 0.5)
-        radius = min(kx, width - 1 - kx, ky, height - 1 - ky)
-        self.cbed = self.cbed[
-            ..., ky - radius:ky + radius + 1, kx - radius:kx + radius + 1
-        ].clone(memory_format=torch.contiguous_format)
+    # Destructive modification
+    def shift_center(self, kx: float | None = None, ky: float | None = None) -> None: pass
+
 
     def crop_real(self, ystart: int, yend: int, xstart: int, xend: int) -> None:
         """Destructively crop scan axes using Python slice bounds (end exclusive).
@@ -253,3 +213,9 @@ class CBEDDataset(Dataset[torch.Tensor]):
             raise ValueError("pad shape must not be smaller than the detector shape")
         dy, dx = height - old_height, width - old_width
         self.cbed = F.pad(self.cbed, (dx // 2, dx - dx // 2, dy // 2, dy - dy // 2))
+
+
+    # Visualization
+    def preview_cbed(self, scale: Literal["linear", "log"] = "linear"): pass
+
+    def preview_real(self, method: Literal["ADF", "BF", "sum", "square_sum"] = "ADF"): pass
