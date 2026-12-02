@@ -4,9 +4,13 @@ from typing import Literal, Sequence
 
 import h5py
 from scipy.io import loadmat, savemat
+from scipy.ndimage import binary_fill_holes, label
 import numpy as np
 from numpy.typing import DTypeLike
 from matplotlib import pyplot as plt
+from matplotlib.axes import Axes
+from matplotlib.colors import LogNorm
+from matplotlib.patches import Circle
 import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset
@@ -36,7 +40,7 @@ class CBEDDataset(Dataset[torch.Tensor]):
             cbed = np.asarray(cbed, dtype=np.float32)
         cbed = torch.as_tensor(cbed, dtype=torch.float32)
         if amplitude:
-            cbed = cbed.clamp_min_(0).sqrt_()
+            cbed = cbed.clamp_min(0).sqrt_()
         self.cbed = cbed
         self.is_amplitude = amplitude
 
@@ -167,16 +171,100 @@ class CBEDDataset(Dataset[torch.Tensor]):
         else:
             print("Already stored as intensity")
 
-    def find_center(self) -> tuple[int, int]: return (0, 0)
+    def _sum_intensity(
+        self, values: torch.Tensor, dim: tuple[int, ...], power: int = 1
+    ) -> torch.Tensor:
+        exponent = 2 * power if self.is_amplitude else power
+        if exponent == 1:
+            total = values.sum(dim=dim)
+        else:
+            # Reduce powers without allocating another full diffraction tensor.
+            total = torch.linalg.vector_norm(values, ord=exponent, dim=dim).pow_(exponent)
+        if not torch.isfinite(total).all():
+            # Retry in float64 in case a finite input overflowed the reduction.
+            promoted = values.to(device="cpu", dtype=torch.float64, copy=True)
+            return promoted.pow_(exponent).sum(dim=dim)
+        return total
 
-    def bright_field_radius(self): pass
+    def _mean_pattern(self) -> np.ndarray:
+        total = self._sum_intensity(self.cbed.detach(), dim=(0, 1))
+        return total.cpu().numpy().astype(np.float64, copy=False) / len(self)
 
+    @staticmethod
+    def _centroid_pixel(pattern: np.ndarray, background: float = 0.0) -> tuple[int, int]:
+        if not np.isfinite(pattern).all():
+            raise ValueError("centroid requires finite mean intensities")
+        weights = np.maximum(pattern - background, 0)
+        total = weights.sum()
+        if total <= 0:
+            raise ValueError("centroid requires positive total intensity")
+        height, width = pattern.shape
+        kx = weights.sum(axis=0) @ np.arange(width) / total
+        ky = weights.sum(axis=1) @ np.arange(height) / total
+        return int(kx + 0.5), int(ky + 0.5)
 
+    def find_center(self) -> tuple[int, int]:
+        """Return the mean pattern's intensity centroid as a zero-based (kx, ky).
 
+        Negative mean intensities contribute zero weight. Coordinates are
+        rounded to the nearest detector pixel, with halves rounded up.
+        """
+        return self._centroid_pixel(self._mean_pattern())
+
+    def _bright_field_disk(self, pattern: np.ndarray) -> tuple[np.ndarray, tuple[int, int]]:
+        perimeter = np.concatenate(
+            (pattern[0], pattern[-1], pattern[1:-1, 0], pattern[1:-1, -1])
+        )
+        background = float(np.median(perimeter))
+        kx, ky = self._centroid_pixel(pattern, background)
+        neighborhood = pattern[max(0, ky - 1):ky + 2, max(0, kx - 1):kx + 2]
+        core = neighborhood[neighborhood > background]
+        if core.size == 0:
+            raise ValueError("bright-field disk requires a signal near the centroid")
+
+        threshold = (np.median(core) + background) / 2
+        regions, _ = label(binary_fill_holes(pattern > threshold)) # type: ignore
+        disk = regions[ky, kx]
+        if disk == 0:
+            raise ValueError("bright-field disk requires a region surrounding the centroid")
+        return regions == disk, (kx, ky)
+
+    @staticmethod
+    def _disk_radius(mask: np.ndarray) -> float:
+        return float(np.sqrt(np.count_nonzero(mask) / np.pi))
+
+    def bright_field_radius(self) -> float:
+        """Estimate the radius in detector pixels from the mean intensity pattern.
+
+        Estimate the background from the detector perimeter and locate the
+        centroid of the signal above it. Threshold halfway between the
+        background and the typical intensity near that centroid. Fill holes
+        in the resulting disk and return the radius of a circle with its area.
+        """
+        mask, _ = self._bright_field_disk(self._mean_pattern())
+        return self._disk_radius(mask)
 
     # Destructive modification
-    def shift_center(self, kx: float | None = None, ky: float | None = None) -> None: pass
+    def shift_center(self, kx: float | None = None, ky: float | None = None) -> None:
+        """Translate (kx, ky) to (width // 2, height // 2) on the detector grid.
 
+        Fill omitted coordinates from ``find_center()`` and round fractional
+        coordinates to the nearest pixel, with halves rounded up. Discard
+        pixels shifted past the detector boundary and fill vacated pixels
+        with zeros.
+        """
+        height, width = self.cbed.shape[-2:]
+        if kx is None or ky is None:
+            found_kx, found_ky = self.find_center()
+            kx = found_kx if kx is None else kx
+            ky = found_ky if ky is None else ky
+        if not (0 <= kx <= width - 1 and 0 <= ky <= height - 1):
+            raise ValueError("center coordinates must lie inside the detector")
+
+        dx = width // 2 - int(kx + 0.5)
+        dy = height // 2 - int(ky + 0.5)
+        if dx or dy:
+            self.cbed = F.pad(self.cbed, (dx, -dx, dy, -dy))
 
     def crop_real(self, ystart: int, yend: int, xstart: int, xend: int) -> None:
         """Destructively crop scan axes using Python slice bounds (end exclusive).
@@ -216,6 +304,67 @@ class CBEDDataset(Dataset[torch.Tensor]):
 
 
     # Visualization
-    def preview_cbed(self, scale: Literal["linear", "log"] = "linear"): pass
+    @staticmethod
+    def _show_image(
+        image: np.ndarray, norm: LogNorm | None = None, *, ring: Circle | None = None
+    ) -> Axes:
+        _, ax = plt.subplots()
+        ax.imshow(image, cmap="gray", norm=norm)
+        if ring is not None:
+            ax.add_patch(ring)
+        plt.show()
+        return ax
 
-    def preview_real(self, method: Literal["ADF", "BF", "sum", "square_sum"] = "ADF"): pass
+    def preview_cbed(
+        self,
+        idx: int | None = None,
+        scale: Literal["linear", "log"] = "linear",
+        *,
+        show_rbf: bool = False,
+    ) -> Axes:
+        """Display the diffraction pattern at flattened scan index ``idx``.
+
+        Use ``idx=None`` for the scan average. The optional bright-field
+        radius ring is estimated from the displayed pattern.
+        """
+        if scale not in ("linear", "log"):
+            raise ValueError(f"unsupported CBED scale: {scale!r}")
+        if idx is None:
+            pattern = self._mean_pattern()
+        else:
+            pattern = self[idx].detach().cpu().numpy().astype(np.float64)
+            if self.is_amplitude:
+                np.square(pattern, out=pattern)
+        norm = None
+        if scale == "log":
+            if not np.any(np.isfinite(pattern) & (pattern > 0)):
+                raise ValueError("log scale requires at least one finite positive intensity")
+            norm = LogNorm()
+        ring = None
+        if show_rbf:
+            mask, center = self._bright_field_disk(pattern)
+            ring = Circle(
+                center, self._disk_radius(mask), fill=False, edgecolor="tab:red", linewidth=1.5
+            )
+        return self._show_image(pattern, norm=norm, ring=ring)
+
+    def preview_real(self, method: Literal["ADF", "BF", "sum", "square_sum"] = "ADF") -> Axes:
+        """Display a virtual scan image and return its Matplotlib axes.
+
+        ``BF`` sums intensity within the estimated bright-field disk and
+        ``ADF`` sums intensity outside it. ``sum`` uses every detector pixel
+        and ``square_sum`` sums squared intensities over the entire detector.
+        """
+        values = self.cbed.detach()
+        if method in ("BF", "ADF"):
+            disk, _ = self._bright_field_disk(self._mean_pattern())
+            mask = torch.as_tensor(disk, device=values.device)
+            if method == "ADF":
+                mask = ~mask
+            image = self._sum_intensity(values[..., mask], dim=(-1,))
+        elif method in ("sum", "square_sum"):
+            power = 2 if method == "square_sum" else 1
+            image = self._sum_intensity(values, dim=(-2, -1), power=power)
+        else:
+            raise ValueError(f"unsupported real-space preview method: {method!r}")
+        return self._show_image(image.cpu().numpy())
