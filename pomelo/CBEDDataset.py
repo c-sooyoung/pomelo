@@ -1,5 +1,4 @@
 from pathlib import Path
-from os import PathLike
 from typing import Literal, Sequence
 
 import h5py
@@ -45,13 +44,9 @@ class CBEDDataset(Dataset[torch.Tensor]):
         self.is_amplitude = amplitude
 
     def __len__(self) -> int:
-        """Return the number of scan positions."""
         return self.cbed.shape[0] * self.cbed.shape[1]
 
     def __getitem__(self, index: int) -> torch.Tensor:
-        """Return a 2D float32 pattern at a flattened scan index."""
-        if index < -len(self) or index >= len(self):
-            raise IndexError("CBEDDataset index out of range")
         scan_y, scan_x = divmod(index, self.cbed.shape[1])
         return self.cbed[scan_y, scan_x]
 
@@ -83,41 +78,35 @@ class CBEDDataset(Dataset[torch.Tensor]):
         For ``format='pt'``, load a saved tensor onto the CPU using
         ``torch.load(weights_only=True)``. No key is needed.
 
-        ``axes`` follows ``numpy.transpose`` and maps source axes to
-        (scan_y, scan_x, detector_y, detector_x).
+        Use ``permute`` after loading if the source axes need reordering to
+        ``(scan_y, scan_x, detector_y, detector_x)``.
 
         Set ``amplitude=True`` to store the square root of the loaded
         intensities, clamping negative values to zero. Files written by
         ``save_as`` contain intensities regardless of the storage mode.
         """
-        def _from_raw() -> np.ndarray:
+        if format is None:
+            format = Path(path).suffix[1:]
+
+        if format == "raw":
             if shape is None:
                 raise ValueError("shape is required for raw files")
-            return np.fromfile(path, dtype=dtype, offset=offset).reshape(shape)
-
-        def _from_hdf5() -> np.ndarray:
+            data = np.fromfile(path, dtype=dtype, offset=offset).reshape(shape)
+        elif format == "hdf5":
             if not key:
                 raise ValueError("key is required for HDF5 files")
             with h5py.File(path, "r") as handle:
-                return handle[key][()] # type: ignore
-
-        def _from_mat() -> np.ndarray:
+                data = handle[key][()]  # type: ignore
+        elif format == "mat":
             if not key:
                 raise ValueError("key is required for MAT files")
-            return loadmat(str(path), variable_names=[key])[key]
+            data = loadmat(str(path), variable_names=[key])[key]
+        elif format == "pt":
+            data = torch.load(path, map_location="cpu", weights_only=True)
+        else:
+            raise ValueError(f"unsupported file type: {format!r}")
 
-        def _from_pt() -> torch.Tensor:
-            return torch.load(path, map_location="cpu", weights_only=True)
-
-        loaders = {"raw": _from_raw, "hdf5": _from_hdf5, "mat": _from_mat, "pt": _from_pt}
-        try:
-            if format is None:
-                format = Path(path).suffix[1:]
-            loader = loaders[format]
-        except KeyError:
-            raise ValueError(f"unsupported file type: {format!r}") from None
-
-        return cls(loader(), amplitude=amplitude)
+        return cls(data, amplitude=amplitude) # type: ignore
 
     def save_as(self, path: str, format: Literal["torch", "mat", "hdf5"], key: str = "cbed") -> None:
         """Save intensities, preserving the current axis order and float32 dtype.
@@ -128,25 +117,19 @@ class CBEDDataset(Dataset[torch.Tensor]):
         Amplitude storage is squared before saving, so files can be reloaded
         in either storage mode without requiring representation metadata.
         """
-        def _to_pt() -> None:
-            torch.save(data.clone(memory_format=torch.contiguous_format), path)
-
-        def _to_mat() -> None:
-            savemat(str(path), {key: data.numpy()}, appendmat=False)
-
-        def _to_hdf5() -> None:
-            with h5py.File(path, "w") as handle:
-                handle.create_dataset(key, data=data.numpy())
-
-        savers = {"torch": _to_pt, "mat": _to_mat, "hdf5": _to_hdf5}
-        try:
-            saver = savers[format]
-        except KeyError:
-            raise ValueError(f"unsupported file type: {format!r}") from None
+        if format not in ("torch", "mat", "hdf5"):
+            raise ValueError(f"unsupported file type: {format!r}")
         data = self.cbed.detach().cpu()
         if self.is_amplitude:
             data = data.square()
-        saver()
+
+        if format == "torch":
+            torch.save(data.clone(memory_format=torch.contiguous_format), path)
+        elif format == "mat":
+            savemat(str(path), {key: data.numpy()}, appendmat=False)
+        else:
+            with h5py.File(path, "w") as handle:
+                handle.create_dataset(key, data=data.numpy())
         print(f"Saved CBED dataset to {path}, format .{key}")
 
     # Basic tensor operations

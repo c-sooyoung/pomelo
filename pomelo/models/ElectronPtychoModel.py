@@ -1,71 +1,53 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from operator import index
 
 import torch
 from torch import nn
 
-from ..propagators.far_field import FarField, _centered_fft2, _centered_ifft2
+from ..CBEDDataset import CBEDDataset
+from ..propagators import FarField
+from ..utilities.electron_wavelength import electron_wavelength_angstrom
+from ..utilities.fourier import centered_fft2, centered_ifft2
+from ..utilities.model_electron_probe import model_electron_probe
 
 
-_OBJECT_GUARD_PIXELS = 4
+_OBJECT_PADDING_PIXELS = 4 # safety boundary pixels around the calculated object size
 
 
 class ElectronPtychoModel(nn.Module):
-    """A single-slice model for a regular electron scan.
-
-    ``detector_shape`` is ``(height, width)``. ``Nx`` and ``Ny`` are the
-    numbers of scan positions along x and y. A positive ``rotation_deg``
-    rotates the scan x axis toward positive detector y. ``alpha_mrad`` is
-    the convergence semiangle and ``rbf_px`` sets its radius on the detector.
-    Positive ``defocus_angstrom`` places the probe focus downstream of the
-    object plane.
-
-    The complex object starts at unit transmission. The complex probe starts
-    from a circular aperture with quadratic defocus and unit total intensity.
-    Both tensors are trainable. The calibrated object pixel sizes are stored
-    as ``pixel_size_angstrom`` in ``(y, x)`` order.
-    The detector propagator defaults to the centered far-field FFT.
-    """
+    patch_origins: torch.Tensor
+    fractional_shifts: torch.Tensor
+    _rows: torch.Tensor
+    _columns: torch.Tensor
+    _frequency_y: torch.Tensor
+    _frequency_x: torch.Tensor
 
     def __init__(
         self,
-        detector_shape: tuple[int, int],
-        *,
+        data: CBEDDataset,
         voltage_kV: float,
         alpha_mrad: float,
         defocus_angstrom: float,
-        rbf_px: float,
-        Nx: int,
-        Ny: int,
         scan_step_angstrom: float,
         rotation_deg: float,
         detector_propagator: nn.Module | None = None,
     ) -> None:
         super().__init__()
-        height, width = map(index, detector_shape)
-        Nx, Ny = index(Nx), index(Ny)
-        if min(height, width, Nx, Ny) < 1:
-            raise ValueError("detector_shape, Nx, and Ny must have positive dimensions")
-        for name, value in (("voltage_kV", voltage_kV), ("alpha_mrad", alpha_mrad), ("rbf_px", rbf_px)):
-            if not math.isfinite(value) or value <= 0:
-                raise ValueError(f"{name} must be finite and positive")
-        if not math.isfinite(scan_step_angstrom) or scan_step_angstrom < 0:
-            raise ValueError("scan_step_angstrom must be finite and non-negative")
-        if not math.isfinite(defocus_angstrom) or not math.isfinite(rotation_deg):
-            raise ValueError("defocus_angstrom and rotation_deg must be finite")
 
-        # Relativistic de Broglie wavelength from hc in keV Å and mc² in keV.
-        self.wavelength_angstrom = 12.39841984 / math.sqrt(voltage_kV * (voltage_kV + 2 * 510.99895))
-        reciprocal_pixel = (alpha_mrad * 1e-3) / (self.wavelength_angstrom * rbf_px)
+        Ny, Nx, height, width = data.cbed.shape
+        self.scan_shape = (Ny, Nx)
+        self.detector_shape = (height, width)
+        self.rbf_px = data.bright_field_radius()
+        self.wavelength_angstrom = electron_wavelength_angstrom(voltage_kV)
+        reciprocal_pixel = (alpha_mrad * 1e-3) / (self.wavelength_angstrom * self.rbf_px)
         pixel_y = 1 / (height * reciprocal_pixel)
         pixel_x = 1 / (width * reciprocal_pixel)
         self.pixel_size_angstrom = (pixel_y, pixel_x)
-        self.scan_shape = (Ny, Nx)
-        self.detector_shape = (height, width)
 
-        # Rotate in real-space units before converting each axis to pixels.
+        ## Generate raster scan grid and initial object
         scan_y, scan_x = torch.meshgrid(
             torch.arange(Ny, dtype=torch.float64) * scan_step_angstrom,
             torch.arange(Nx, dtype=torch.float64) * scan_step_angstrom,
@@ -80,105 +62,48 @@ class ElectronPtychoModel(nn.Module):
             ),
             dim=-1,
         ).reshape(-1, 2)
-        positions = positions - positions.amin(dim=0) + _OBJECT_GUARD_PIXELS
+        positions = positions - positions.amin(dim=0) + _OBJECT_PADDING_PIXELS
         origins = positions.floor().long()
         self.register_buffer("patch_origins", origins)
         self.register_buffer("fractional_shifts", (positions - origins).float())
         last_y, last_x = positions.ceil().long().amax(dim=0).tolist()
         object_shape = (
-            last_y + height + _OBJECT_GUARD_PIXELS,
-            last_x + width + _OBJECT_GUARD_PIXELS,
+            last_y + height + _OBJECT_PADDING_PIXELS,
+            last_x + width + _OBJECT_PADDING_PIXELS,
         )
-        self.object = nn.Parameter(torch.ones(object_shape, dtype=torch.complex64))
+        self.object = nn.Parameter(torch.rand(object_shape, dtype=torch.complex64))
 
+        # Patch offsets and frequencies used by fractional probe shifts
         rows = torch.arange(height)[:, None]
         columns = torch.arange(width)
-        qy_px, qx_px = rows - height // 2, columns - width // 2
         self.register_buffer("_rows", rows, persistent=False)
         self.register_buffer("_columns", columns, persistent=False)
-        self.register_buffer("_frequency_y", qy_px.float() / height, persistent=False)
-        self.register_buffer("_frequency_x", qx_px.float() / width, persistent=False)
+        self.register_buffer("_frequency_y", (rows - height // 2).float() / height, persistent=False)
+        self.register_buffer("_frequency_x", (columns - width // 2).float() / width, persistent=False)
 
-        radius_sq = (qy_px.square() + qx_px.square()).double()
-        aperture = (radius_sq <= rbf_px**2).double()
-        aperture /= torch.linalg.vector_norm(aperture)
-        # Positive defocus adds phase that forward free-space propagation cancels.
-        phase = radius_sq * (math.pi * self.wavelength_angstrom * defocus_angstrom * reciprocal_pixel**2)
-        pupil = torch.polar(aperture, phase).to(torch.complex64)
-        self.probe = nn.Parameter(_centered_ifft2(pupil))
-        self.set_detector_propagator(FarField() if detector_propagator is None else detector_propagator)
+        ## Generate initial probe
+        probe = model_electron_probe(
+            self.detector_shape,
+            dx_angstrom=pixel_x,
+            dy_angstrom=pixel_y,
+            voltage_kV=voltage_kV,
+            alpha_mrad=alpha_mrad,
+            defocus_angstrom=defocus_angstrom,
+        ).to(dtype=torch.complex64)
+        self.probe = nn.Parameter(probe / torch.linalg.vector_norm(probe)) # Initialize probe with unit total intensity.
 
-    def set_detector_propagator(self, operator: nn.Module) -> None:
-        """Install a wave operator calibrated for this model's detector grid.
-
-        Supply ``is_unitary=True`` and ``inverse(waves)`` on the operator to
-        enable the model's detector projection.
-        """
-        if not isinstance(operator, nn.Module):
-            raise TypeError("the detector propagator must be a torch.nn.Module")
-        with torch.no_grad():
-            wave = operator(torch.zeros_like(self.probe))
-        if (
-            not isinstance(wave, torch.Tensor)
-            or wave.shape != self.detector_shape
-            or wave.dtype != self.probe.dtype
-            or wave.device != self.probe.device
-        ):
-            raise ValueError("the detector propagator must match the model's detector shape, dtype, and device")
-        self.detector_propagator = operator
-
-    @property
-    def projections(self) -> ElectronPtychoModel | None:
-        """Provide single-slice projection operations for unitary propagation."""
-        operator = self.detector_propagator
-        if getattr(operator, "is_unitary", False) and callable(getattr(operator, "inverse", None)):
-            return self
-        return None
+        self.detector_propagator = (FarField() if detector_propagator is None else detector_propagator)
 
     def forward(self, idx: int | torch.Tensor) -> torch.Tensor:
-        """Return centered complex CBED waves in flattened, x-fastest scan order.
-
-        An integer or scalar integer tensor returns ``(height, width)``.
-        A 1D integer tensor returns ``(batch, height, width)``.
-        """
         if isinstance(idx, torch.Tensor):
-            if idx.ndim > 1 or idx.dtype not in (torch.int32, torch.int64):
-                raise TypeError("idx must be an integer or a scalar or 1D integer tensor")
-            if idx.numel() == 0:
-                return self.probe.expand(0, -1, -1)
             idx = idx.to(device=self.patch_origins.device)
-        else:
-            idx = index(idx)
-
         object_patches, probes = self.view(idx)
         return self.detector_propagator(probes * object_patches)
 
-    def predict_intensity(self, idx: int | torch.Tensor) -> torch.Tensor:
-        """Return the squared magnitude of the detector waves."""
-        return self(idx).abs().square()
-
-    @property
-    def scan_center_px(self) -> torch.Tensor:
-        """Return the mean probe center in object pixels in ``(y, x)`` order."""
-        center = (self.patch_origins + self.fractional_shifts.real).mean(0)
-        return center + center.new_tensor([size // 2 for size in self.probe.shape])
-
-    @torch.no_grad()
-    def illumination_map(self, *, batch_size: int = 64) -> torch.Tensor:
-        """Sum the shifted probe intensities on the object grid."""
-        batch_size = index(batch_size)
-        if batch_size < 1:
-            raise ValueError("batch_size must be positive")
-
-        height, width = self.object.shape
-        illumination = self.probe.real.new_zeros(height * width)
-        indices = torch.arange(len(self.patch_origins), device=self.probe.device)
-        for batch in indices.split(batch_size):
-            rows, columns = self._patch_indices(batch)
-            probe = self._shift_probe(self.probe, batch)
-            pixels = (rows * width + columns).flatten()
-            illumination.scatter_add_(0, pixels, probe.abs().square().flatten())
-        return illumination.view(height, width)
+    def view(self, idx: int | torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the object patches and shifted probes for the scan indices."""
+        rows, columns = self._patch_indices(idx)
+        return self.object[rows, columns], self._shift_probe(self.probe, idx)
 
     def _patch_indices(self, idx: int | torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         origins = self.patch_origins[idx]
@@ -186,51 +111,76 @@ class ElectronPtychoModel(nn.Module):
         columns = origins[..., 1, None, None] + self._columns
         return rows, columns
 
-    def _shift_probe(
-        self, probe: torch.Tensor, idx: int | torch.Tensor, *, adjoint: bool = False
-    ) -> torch.Tensor:
+    def _shift_probe(self, probe: torch.Tensor, idx: int | torch.Tensor, *, adjoint: bool = False) -> torch.Tensor:
         shifts = self.fractional_shifts[idx]
         # Translate the probe within each object patch using a Fourier phase ramp.
         phase = (math.tau if adjoint else -math.tau) * (
             shifts[..., 0, None, None] * self._frequency_y
             + shifts[..., 1, None, None] * self._frequency_x
         )
-        return _centered_ifft2(_centered_fft2(probe) * torch.exp(1j * phase))
+        return centered_ifft2(centered_fft2(probe) * torch.exp(1j * phase))
 
-    def view(self, idx: int | torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return the object patches and shifted probes for the scan indices."""
-        rows, columns = self._patch_indices(idx)
-        return self.object[rows, columns], self._shift_probe(self.probe, idx)
+    def predict_intensity(self, idx: int | torch.Tensor) -> torch.Tensor:
+        """Return the squared magnitude of the detector waves."""
+        return self(idx).abs().square()
 
-    def project_detector(
-        self, exit_wave: torch.Tensor, amplitude: torch.Tensor, mask: torch.Tensor | None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return the exit-wave correction and the detector amplitude residual."""
-        operator = self.detector_propagator
-        wave = operator(exit_wave)
-        residual = amplitude - wave.abs()
-        if mask is not None:
-            residual = torch.where(mask, residual, 0)
-        correction = residual * torch.exp(1j * torch.angle(wave))
-        return operator.inverse(correction), residual
 
-    @torch.no_grad()
-    def apply_updates(
-        self, idx: int | torch.Tensor, object_update: torch.Tensor | None, probe_update: torch.Tensor | None
-    ) -> None:
-        """Accumulate object deltas and average probe deltas on their shared grid."""
-        batched = isinstance(idx, torch.Tensor) and idx.ndim == 1
-        if probe_update is not None and self.probe.requires_grad:
-            probe_update = self._shift_probe(probe_update, idx, adjoint=True)
-            if batched:
-                probe_update = probe_update.mean(dim=0)
-        else:
-            probe_update = None
-        if object_update is not None and self.object.requires_grad:
-            rows, columns = self._patch_indices(idx)
-            if batched:
-                self.object.index_put_((rows, columns), object_update, accumulate=True)
-            else:
-                self.object[rows, columns] += object_update
-        if probe_update is not None:
-            self.probe.add_(probe_update)
+    # EPIE functions. To be reimplemented later
+
+    # # Solver setup helper. EPIESolver.run() reads this to get the model's
+    # # projection methods when the detector is unitary and has an inverse.
+    # @property
+    # def projections(self) -> ElectronPtychoModel | None:
+    #     """Return this model as the projection provider for a unitary detector."""
+    #     operator = self.detector_propagator
+    #     if getattr(operator, "is_unitary", False) and callable(getattr(operator, "inverse", None)):
+    #         return self
+    #     return None
+
+    # # Analysis helper for centering an object crop. Averages the continuous
+    # # patch origins and adds the offset to the probe center.
+    # @property
+    # def scan_center_px(self) -> torch.Tensor:
+    #     """Return the mean probe center in object pixels in ``(y, x)`` order."""
+    #     center = (self.patch_origins + self.fractional_shifts.real).mean(0)
+    #     return center + center.new_tensor([size // 2 for size in self.probe.shape])
+
+    # # ePIE calls this projection helper for each batch. It gives the masked
+    # # amplitude residual the predicted detector phase and propagates it back.
+    # def project_detector(
+    #     self, exit_wave: torch.Tensor, amplitude: torch.Tensor, mask: torch.Tensor | None
+    # ) -> tuple[torch.Tensor, torch.Tensor]:
+    #     """Return the exit-wave correction and the detector amplitude residual."""
+    #     operator = self.detector_propagator
+    #     inverse: Callable[[torch.Tensor], torch.Tensor] | None = getattr(operator, "inverse", None)
+    #     if not callable(inverse):
+    #         raise ValueError("detector projection requires a propagator with inverse(waves)")
+    #     wave = operator(exit_wave)
+    #     residual = amplitude - wave.abs()
+    #     if mask is not None:
+    #         residual = torch.where(mask, residual, 0)
+    #     correction = residual * torch.exp(1j * torch.angle(wave))
+    #     return inverse(correction), residual
+
+    # # ePIE calls this update helper after computing deltas. It adds object deltas
+    # # to their patches and shifts probe deltas back before averaging a batch.
+    # @torch.no_grad()
+    # def apply_updates(
+    #     self, idx: int | torch.Tensor, object_update: torch.Tensor | None, probe_update: torch.Tensor | None
+    # ) -> None:
+    #     """Accumulate object deltas and average probe deltas on their shared grid."""
+    #     batched = isinstance(idx, torch.Tensor) and idx.ndim == 1
+    #     if probe_update is not None and self.probe.requires_grad:
+    #         probe_update = self._shift_probe(probe_update, idx, adjoint=True)
+    #         if batched:
+    #             probe_update = probe_update.mean(dim=0)
+    #     else:
+    #         probe_update = None
+    #     if object_update is not None and self.object.requires_grad:
+    #         rows, columns = self._patch_indices(idx)
+    #         if batched:
+    #             self.object.index_put_((rows, columns), object_update, accumulate=True)
+    #         else:
+    #             self.object[rows, columns] += object_update
+    #     if probe_update is not None:
+    #         self.probe.add_(probe_update)
