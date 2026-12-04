@@ -60,3 +60,22 @@ def model_electron_probe(
 
     probe = centered_ifft2(aperture * torch.exp(-1j * chi))
     return probe / probe.abs().sum()
+
+
+def initial_electron_probe(
+    probe_shape: Sequence[int],
+    voltage_kV: float,
+    alpha_mrad: float,
+    defocus_angstrom: float,
+    pixel_size_angstrom: tuple[float, float],
+) -> torch.Tensor:
+    pixel_y, pixel_x = pixel_size_angstrom
+    probe = model_electron_probe(
+        probe_shape,
+        voltage_kV=voltage_kV,
+        alpha_mrad=alpha_mrad,
+        defocus_angstrom=defocus_angstrom,
+        dx_angstrom=pixel_x,
+        dy_angstrom=pixel_y,
+    ).to(dtype=torch.complex64)
+    return probe / torch.linalg.vector_norm(probe)

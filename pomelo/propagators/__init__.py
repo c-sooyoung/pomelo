@@ -1,3 +1,4 @@
-from .far_field import FarField
+from .FarField import FarField
+from .Fresnel import Fresnel
 
-__all__ = ["FarField"]
+__all__ = ["FarField", "Fresnel"]

@@ -1,0 +1,90 @@
+# Project topology of POMELO
+
+## Core
+`PtychoModel(object, probe, geometry, detector_propagator, interaction=..., readout=...)` composes the forward model. A single `idx` is an integer and a batch is a 1D index tensor.
+
+- object and probe
+    - fields supplied to the geometry as tensors or parameterized modules
+- geometry
+    - `sample_object(object, idx)` returns object patches
+    - `place_probe(probe, idx)` returns placed probes
+- interaction
+    - `interaction(patches, probes)` returns exit waves
+- detector propagator
+    - `detector_propagator(exit_waves)` returns complex detector waves
+- readout
+    - `readout(detector_waves)` returns predicted intensities
+- model calls
+    - `model.view(idx)` returns `(object_patches, placed_probes)`
+    - `model(idx)` calls `forward(idx)` and returns detector waves
+    - `model.predict_intensity(idx)` applies the readout and returns intensities
+
+## Implementation
+
+- geometry
+    - `PatchGeometry(positions_px, patch_shape)` takes top-left patch origins in `(y, x)` object pixels and determines `object_shape`
+    - gathers patches at integer origins and applies the remaining fractional offsets as Fourier shifts to the probe
+    - `RasterGeometry` builds a regular scan and padded object grid from the scan shape, patch shape, pixel sizes, scan step, and rotation
+    - `geometry.positions_px(idx=None)` returns continuous patch origins in scan order
+    - `RefinedPatchGeometry(positions_px, patch_shape, max_subpixel_px=0.5, max_drift_px=16.0)` adds trainable per-position offsets and linear drift
+        - uses `drift_speed * normalized_scan_index`, with scan indices scaled from 0 to 1 and drift speed in pixels across the scan
+        - reserves padding in `object_shape` for both corrections, so construct this geometry before allocating the object
+        - recomputes integer patch origins and fractional probe shifts from the corrected positions
+        - fit with AD or MLE and use `geometry_lr` for the position parameters. Freeze `subpixel_offsets` to fit drift first
+    - `geometry.add_to_object_(object, idx, delta)` scatter-adds patch deltas in place and returns `None`
+    - `geometry.unplace_probe(waves, idx)` reverses fractional shifts and returns waves aligned to the shared probe grid
+- interaction
+    - defaults to `torch.mul`
+    - `interactions.apply_object_to_probe_modes(patches, probes)` broadcasts each object patch over the probe modes
+    - `Multislice(interslice_propagator, slice_interaction=torch.mul)` takes patches in `(..., slice, y, x)` order
+        - multiplies by each slice and propagates between slices, then returns the final exit wave
+        - `forward_with_incident(patches, probes)` also returns the incident wave at each slice for ePIE
+- propagator
+    - `FarField.forward(exit_waves)` applies a centered orthonormal FFT on the last two axes
+    - `FarField.inverse(detector_waves)` returns exit-plane waves and `adjoint(detector_waves)` gives the same result
+    - `Fresnel(wave_shape, pixel_size_angstrom, wavelength_angstrom, distance_angstrom)` propagates complex waves between parallel planes on the same lateral grid
+        - `Fresnel.adjoint(waves)` backpropagates slice corrections
+- readout
+    - the default takes squared magnitudes
+    - `incoherent_intensity` sums squared magnitudes over the probe modes
+- model
+    - registers plain object and probe tensors as `nn.Parameter`s
+    - `ElectronPtychoModel` assembles `RasterGeometry`, `FarField`, and calibrated initial fields
+    - `MixedStateElectronPtychoModel` adds a probe mode stack and its interaction and readout
+    - `MultisliceElectronPtychoModel` takes `num_slices`, `slice_thickness_angstrom`, and optional `num_modes` in addition to the electron settings
+        - initializes an object of shape `(slice, y, x)` at unit transmission and uses a shared slice spacing
+        - fits through AD, MLE, or ePIE
+    - `model.update_patch(idx, delta)` delegates explicit object updates to `geometry.add_to_object_` and returns `None`
+- constraints
+    - `model.probe_constraint = ProbeAperture(mask)` applies a centered Fourier support mask to each probe mode
+    - `model.object_constraint = GaussianSliceSmoothing(sigma_slices, strength=0.1)` blends complex transmission with a 1D Gaussian blur along slice depth
+    - `model.constrain_probe_()` and `model.constrain_object_()` apply the assigned projections to tensor-backed fields in place
+    - solvers constrain the active fields before fitting, then apply the probe projection per batch and object smoothing per sweep
+- solver
+    - `solver.solve(model, data, iterations, batch_size)` updates the model in place and returns a list of amplitude RMSE values, one per scan sweep
+    - `ADSolver(lr=0.01, object_lr=None, probe_lr=None, name="AD", geometry_lr=None)` uses Adam with optional per-component learning rates
+        - fits intensity MSE using differentiable `model.predict_intensity(idx)` and the trainable tensors from `model.parameters()`
+        - `solve` defaults to `batch_size=16`
+    - `MLESolver(noise_model="gaussian", ...)` shares the AD optimizer loop
+        - `gaussian` fits squared amplitude residuals and `poisson` fits the intensity count likelihood
+    - `EPIESolver(object_step=0.8, probe_step=0.2, shuffle=True, seed=None, name="EPIE")` configures the object and probe update steps and scan order
+        - requires pointwise multiplicative slices, a complex probe tensor or mode stack, and a unitary detector propagator with `inverse`
+        - for `Multislice` backpropagates the projected detector correction through the adjoint between slices
+        - `solve` defaults to `batch_size=1` and accepts a boolean `mask` to select valid detector pixels
+        - `model.update_patch(idx, delta)` adds object corrections and `geometry.unplace_probe(waves, idx)` aligns probe corrections before the solver averages and adds them
+        - uses the current scan positions for each update
+- utilities
+    - `centered_fft2(wave)` returns the centered orthonormal spectrum over the last two axes
+    - `centered_ifft2(spectrum)` returns the corresponding centered real-space wave
+    - `electron_wavelength_angstrom(voltage_kV)` returns the relativistic electron wavelength in Å
+    - `electron_pixel_size_angstrom(detector_shape, wavelength_angstrom, alpha_mrad, rbf_px)` returns object pixel sizes `(dy, dx)` in Å per pixel
+    - `model_electron_probe(probe_shape, voltage_kV, alpha_mrad, defocus_angstrom, dx_angstrom, dy_angstrom=None, ...)` returns a complex real-space probe whose magnitudes sum to one
+        - accepts optional aberration coefficients and angles `Cs`, `C3`, `C5`, `C7`, `f_A2`, `theta_A2`, `f_A3`, `theta_A3`, `f_C3`, and `theta_C3`
+    - `initial_electron_probe(probe_shape, voltage_kV, alpha_mrad, defocus_angstrom, pixel_size_angstrom)` returns a `complex64` probe with unit total power
+    - `random_transmission(shape)` returns a random `complex64` object field of the requested shape
+    - `initial_probe_modes(probe, num_modes, method="random")` takes a 2D probe and returns a `(mode, y, x)` stack with the same total power
+        - `method="hermite_gaussian"` generates orthogonal modes from the pupil
+        - internal `_pupil_coordinate(support, dtype)` returns normalized axis coordinates from the illuminated support
+        - internal `_hermite_pupil_modes(pupil, num_modes)` returns the orthogonal secondary pupil modes
+    - `apply_object_to_probe_modes` re-exports the mixed-state interaction for existing utility imports
+    - `incoherent_intensity(waves)` returns the summed intensity by reducing the mode axis immediately before `(y, x)`

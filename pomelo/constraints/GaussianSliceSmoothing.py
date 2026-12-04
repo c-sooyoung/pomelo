@@ -1,0 +1,25 @@
+import math
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+
+class GaussianSliceSmoothing(nn.Module):
+    def __init__(self, sigma_slices: float, strength: float = 0.1) -> None:
+        super().__init__()
+        if sigma_slices <= 0:
+            raise ValueError("sigma_slices must be positive")
+        self.strength = strength
+        self.radius = math.ceil(3 * sigma_slices)
+        offsets = torch.arange(-self.radius, self.radius + 1, dtype=torch.float64)
+        weights = torch.exp(-0.5 * (offsets / sigma_slices).square())
+        self.register_buffer("kernel", (weights / weights.sum()).reshape(1, 1, -1))
+
+    def forward(self, object: torch.Tensor) -> torch.Tensor:
+        if object.ndim != 3:
+            raise ValueError("Gaussian slice smoothing expects (slice, y, x)")
+        columns = object.flatten(1).T.unsqueeze(1)
+        padded = F.pad(columns, (self.radius, self.radius), mode="replicate")
+        smoothed = F.conv1d(padded, self.kernel.to(object)).squeeze(1).T.reshape_as(object)
+        return object.lerp(smoothed, self.strength)
