@@ -1,11 +1,15 @@
 *.mat
 *.hdf5
 *.raw
-*.ipynb
 data
 data/
-notebooks/
 todo.md
+*.tiff
+*.tif
+*/output/*
+
+.virtual_documents/
+
 
 # LINUX   #################################################################################
 
