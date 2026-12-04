@@ -3,6 +3,7 @@ from collections.abc import Sequence
 
 import torch
 from torch import nn
+from torch.nn.functional import grid_sample
 
 from ..utilities.fourier import centered_fft2, centered_ifft2
 
@@ -53,6 +54,52 @@ class PatchGeometry(nn.Module):
         origins, shifts = self._position_components(idx)
         return origins + shifts.real
 
+    def roi(
+        self,
+        object_field: torch.Tensor | nn.Module,
+        scan_shape: tuple[int, int],
+        pixel_size_angstrom: tuple[float, float],
+        padding_angstrom: float = 0.0,
+    ) -> tuple[torch.Tensor, float]:
+
+        field = _field_tensor(object_field)
+        sample_dtype = torch.float64 if field.real.dtype == torch.float64 else torch.float32
+        origins = self.positions_px().to(device=field.device, dtype=sample_dtype).reshape(*scan_shape, 2)
+        patch_center = origins.new_tensor([size // 2 for size in self.patch_shape])
+        pixel_size = origins.new_tensor(pixel_size_angstrom)
+        centers_angstrom = (origins + patch_center) * pixel_size
+
+        # Average the scan edges so individual position corrections have less influence.
+        span_y = (centers_angstrom[-1] - centers_angstrom[0]).mean(dim=0)
+        span_x = (centers_angstrom[:, -1] - centers_angstrom[:, 0]).mean(dim=0)
+        perpendicular = torch.stack((span_x[1], -span_x[0]))
+        signed_area = span_y @ perpendicular
+
+        scan_width = torch.linalg.vector_norm(span_x)
+        axis_x = span_x / scan_width
+        axis_y = perpendicular * signed_area.sign() / scan_width
+        scan_height = signed_area.abs() / scan_width
+        shear = (span_y @ axis_x).abs()
+        # Fit a centered square inside the averaged scan bounds, allowing for shear.
+        side_angstrom = torch.minimum(scan_height, scan_width / (1 + shear / scan_height)).item()
+        side_angstrom += 2 * padding_angstrom
+
+        samples = max(1, round(side_angstrom / min(pixel_size_angstrom)))
+        offsets = (torch.arange(samples, device=field.device, dtype=sample_dtype) + 0.5) / samples
+        offsets = (offsets - 0.5) * side_angstrom
+        center = centers_angstrom.mean(dim=(0, 1))
+        grid_px = (center + offsets[:, None, None] * axis_y + offsets[None, :, None] * axis_x) / pixel_size
+
+        height, width = field.shape[-2:]
+        grid = ((grid_px + 0.5) * 2 / grid_px.new_tensor((height, width)) - 1).flip(-1)
+        channels = field.reshape(-1, height, width)
+        if field.is_complex():
+            channels = torch.cat((channels.real, channels.imag), dim=0)
+        cropped = grid_sample(channels[None].to(sample_dtype), grid[None], align_corners=False)[0]
+        if field.is_complex():
+            cropped = torch.complex(*cropped.chunk(2, dim=0))
+        return cropped.reshape(*field.shape[:-2], samples, samples).to(field.dtype), side_angstrom
+
     def _patch_indices(self, idx: int | torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         origins, _ = self._position_components(idx)
         rows = origins[..., 0, None, None] + self._rows
@@ -95,9 +142,6 @@ class PatchGeometry(nn.Module):
     def add_to_object_(
         self, object: torch.Tensor | nn.Module, idx: int | torch.Tensor, delta: torch.Tensor
     ) -> None:
-        """Scatter-add deltas with the sampled patch shape and object dtype."""
-        if isinstance(object, nn.Module):
-            raise TypeError("PatchGeometry write-back requires a tensor object")
         rows, columns = self._patch_indices(idx)
         spatial_start = rows.ndim - 2
         values = delta.movedim((-2, -1), (spatial_start, spatial_start + 1))
