@@ -20,6 +20,10 @@ class GaussianSliceSmoothing(nn.Module):
         if object.ndim != 3:
             raise ValueError("Gaussian slice smoothing expects (slice, y, x)")
         columns = object.flatten(1).T.unsqueeze(1)
-        padded = F.pad(columns, (self.radius, self.radius), mode="replicate")
+        depth = object.shape[0]
+        # Reflect at the slice edges so the blur preserves the sum along depth.
+        indices = torch.arange(-self.radius, depth + self.radius, device=object.device)
+        indices = indices.remainder(2 * depth)
+        padded = columns.index_select(-1, torch.minimum(indices, 2 * depth - 1 - indices))
         smoothed = F.conv1d(padded, self.kernel.to(object)).squeeze(1).T.reshape_as(object)
         return object.lerp(smoothed, self.strength)
