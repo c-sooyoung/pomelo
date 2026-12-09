@@ -1,8 +1,12 @@
 import math
+from collections.abc import Iterable
+from operator import index
 
 import torch
 from torch.nn.functional import mse_loss
 from tqdm import tqdm
+
+from ..constraints import ProbeNormalization
 
 
 class ADSolver:
@@ -31,8 +35,14 @@ class ADSolver:
         data,
         iterations: int,
         batch_size: int = 16,
+        *,
+        normalize_probe_at: Iterable[int] = (),
     ) -> list[float]:
-        """Fit predicted intensities and return the amplitude RMSE per sweep."""
+        """Fit predicted intensities and return amplitude RMSE per sweep.
+
+        Normalize probe power before fitting at index zero and after each
+        specified completed sweep. Sweep indices are local to this call.
+        """
         values = data.cbed.detach()
         scan_height, scan_width, _, _ = values.shape
         parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
@@ -63,13 +73,19 @@ class ADSolver:
             constrain_object = None
         if constrain_probe is not None and not getattr(model.probe, "requires_grad", True):
             constrain_probe = None
+        normalization_sweeps = set(map(index, normalize_probe_at))
+        probe_normalization = None
+        if iterations > 0 and normalization_sweeps and model.probe.requires_grad:
+            probe_normalization = ProbeNormalization.from_cbed(values, is_amplitude=data.is_amplitude)
         if iterations > 0 and constrain_object is not None:
             constrain_object()
         if iterations > 0 and constrain_probe is not None:
             constrain_probe()
+        if probe_normalization is not None and 0 in normalization_sweeps:
+            probe_normalization.apply_(model.probe)
 
-        with tqdm(range(iterations), desc=self.name, unit="iter") as progress:
-            for _ in progress:
+        with tqdm(range(1, iterations + 1), desc=self.name, unit="iter") as progress:
+            for sweep in progress:
                 indices = torch.randperm(num_positions, device=values.device)
                 squared_error = torch.zeros((), device=device)
                 for batch in indices.split(batch_size):
@@ -94,6 +110,8 @@ class ADSolver:
 
                 if constrain_object is not None:
                     constrain_object()
+                if probe_normalization is not None and sweep in normalization_sweeps:
+                    probe_normalization.apply_(model.probe)
                 rmse = math.sqrt(squared_error.item() / values.numel())
                 history.append(rmse)
                 progress.set_postfix_str(f"Amplitude RMSE={rmse:.6g}", refresh=False)

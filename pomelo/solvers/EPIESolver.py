@@ -1,9 +1,11 @@
 import math
+from collections.abc import Iterable
 from operator import index
 
 import torch
 from tqdm import tqdm
 
+from ..constraints import ProbeNormalization
 from ..interactions import Multislice
 
 
@@ -57,8 +59,14 @@ class EPIESolver:
         iterations: int,
         batch_size: int = 1,
         mask: torch.Tensor | None = None,
+        *,
+        normalize_probe_at: Iterable[int] = (),
     ) -> list[float]:
-        """Update the model in place and return the amplitude RMSE per sweep."""
+        """Update the model in place and return amplitude RMSE per sweep.
+
+        Normalize probe power before fitting at index zero and after each
+        specified completed sweep. Sweep indices are local to this call.
+        """
         iterations, batch_size = index(iterations), index(batch_size)
         object, probe = model.object, model.probe
         interaction = model.interaction
@@ -79,13 +87,19 @@ class EPIESolver:
         history = []
         constrain_object = getattr(model, "constrain_object_", None)
         constrain_probe = getattr(model, "constrain_probe_", None)
+        normalization_sweeps = set(map(index, normalize_probe_at))
+        probe_normalization = None
+        if iterations > 0 and update_probe and normalization_sweeps:
+            probe_normalization = ProbeNormalization.from_cbed(values, is_amplitude=data.is_amplitude)
         if iterations > 0 and update_object and constrain_object is not None:
             constrain_object()
         if iterations > 0 and update_probe and constrain_probe is not None:
             constrain_probe()
+        if probe_normalization is not None and 0 in normalization_sweeps:
+            probe_normalization.apply_(probe)
 
-        with tqdm(range(iterations), desc=self.name, unit="iter") as progress:
-            for _ in progress:
+        with tqdm(range(1, iterations + 1), desc=self.name, unit="iter") as progress:
+            for sweep in progress:
                 if self.shuffle:
                     indices = torch.randperm(num_positions, generator=generator, device="cpu")
                 else:
@@ -106,6 +120,8 @@ class EPIESolver:
 
                 if update_object and constrain_object is not None:
                     constrain_object()
+                if probe_normalization is not None and sweep in normalization_sweeps:
+                    probe_normalization.apply_(probe)
                 rmse = math.sqrt(error.item() / valid_count)
                 history.append(rmse)
                 progress.set_postfix_str(f"Amplitude RMSE={rmse:.6g}", refresh=False)
