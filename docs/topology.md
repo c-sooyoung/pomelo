@@ -57,9 +57,12 @@
     - `model.update_patch(idx, delta)` delegates explicit object updates to `geometry.add_to_object_` and returns `None`
 - constraints
     - `model.probe_constraint = ProbeAperture(mask)` applies a centered Fourier support mask to each probe mode
-    - `model.object_constraint = GaussianSliceSmoothing(sigma_slices, strength=0.1)` blends complex transmission with a 1D Gaussian blur along slice depth
+    - `ProbeNormalization.from_cbed(cbed, is_amplitude=False)` returns a constraint that scales the total probe power across all modes to the mean integrated diffraction intensity
+    - `model.object_constraint = GaussianSliceSmoothing(sigma_slices, strength=0.1)` blends complex transmission with a 1D Gaussian blur along depth. Reflecting boundaries preserve the complex sum across the slices
+    - `MissingWedgeRegularization(object_shape, beta, phase_weight=None)` uses the Fold_slice 3D Fourier mask and amplitude correction for stacks with spatially unwrapped phase. `beta` corresponds to `regularize_layers` and the optional real-space weight scales the phase correction
     - `model.constrain_probe_()` and `model.constrain_object_()` apply the assigned projections to tensor-backed fields in place
-    - solvers constrain the active fields before fitting, then apply the probe projection per batch and object smoothing per sweep
+    - solvers constrain the active fields before fitting, then apply the probe projection per batch and the object projection per sweep
+    - `solver.solve(..., normalize_probe_at=(0, 10, 20))` also normalizes a trainable tensor probe after the initial constraints and after sweeps 10 and 20. The schedule is local to each call and is available in AD, MLE, and ePIE
 - solver
     - `solver.solve(model, data, iterations, batch_size)` updates the model in place and returns a list of amplitude RMSE values, one per scan sweep
     - `ADSolver(lr=0.01, object_lr=None, probe_lr=None, name="AD", geometry_lr=None)` uses Adam with optional per-component learning rates
