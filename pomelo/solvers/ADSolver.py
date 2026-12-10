@@ -7,6 +7,7 @@ from torch.nn.functional import mse_loss
 from tqdm import tqdm
 
 from ..constraints import ProbeNormalization
+from ._constraints import constraint_updates
 
 
 class ADSolver:
@@ -25,8 +26,19 @@ class ADSolver:
         self.name = name
         self.geometry_lr = geometry_lr
 
-    def _loss(self, prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        return mse_loss(prediction, target)
+    @staticmethod
+    def _amplitude_squared_error(
+        prediction: torch.Tensor, target_amplitude: torch.Tensor
+    ) -> torch.Tensor:
+        predicted_amplitude = prediction.detach().clamp_min(0).sqrt_()
+        return (predicted_amplitude - target_amplitude).square().sum()
+
+    def _loss_and_squared_error(
+        self, prediction: torch.Tensor, measured: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the loss and summed squared amplitude error for an intensity batch."""
+        loss = mse_loss(prediction, measured)
+        return loss, self._amplitude_squared_error(prediction, measured.sqrt())
 
     @torch.enable_grad()
     def solve(
@@ -44,8 +56,10 @@ class ADSolver:
         specified completed sweep. Sweep indices are local to this call.
         """
         values = data.cbed.detach()
-        scan_height, scan_width, _, _ = values.shape
+        scan_height, scan_width, detector_height, detector_width = values.shape
         parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
+        if not parameters:
+            raise ValueError("AD and MLE require at least one trainable model parameter")
         device = parameters[0].device
 
         # Use component-specific rates for the parameters they own.
@@ -67,22 +81,22 @@ class ADSolver:
         optimizer = torch.optim.Adam(groups, lr=self.lr)
         num_positions = scan_height * scan_width
         history = []
-        constrain_object = getattr(model, "constrain_object_", None)
-        constrain_probe = getattr(model, "constrain_probe_", None)
-        if constrain_object is not None and not getattr(model.object, "requires_grad", True):
-            constrain_object = None
-        if constrain_probe is not None and not getattr(model.probe, "requires_grad", True):
-            constrain_probe = None
+        apply_constraints = constraint_updates(
+            model,
+            update_object=getattr(getattr(model, "object", None), "requires_grad", True),
+            update_probe=getattr(getattr(model, "probe", None), "requires_grad", True),
+        )
         normalization_sweeps = set(map(index, normalize_probe_at))
         probe_normalization = None
-        if iterations > 0 and normalization_sweeps and model.probe.requires_grad:
-            probe_normalization = ProbeNormalization.from_cbed(values, is_amplitude=data.is_amplitude)
-        if iterations > 0 and constrain_object is not None:
-            constrain_object()
-        if iterations > 0 and constrain_probe is not None:
-            constrain_probe()
-        if probe_normalization is not None and 0 in normalization_sweeps:
-            probe_normalization.apply_(model.probe)
+        if iterations > 0 and normalization_sweeps:
+            if not isinstance(model.probe, torch.Tensor):
+                raise TypeError("Probe normalization requires a tensor-backed probe")
+            if model.probe.requires_grad:
+                probe_normalization = ProbeNormalization.from_cbed(values, sweeps=normalization_sweeps)
+        if iterations > 0:
+            apply_constraints(0)
+        if probe_normalization is not None:
+            probe_normalization.apply_(model.probe, sweep=0)
 
         with tqdm(range(1, iterations + 1), desc=self.name, unit="iter") as progress:
             for sweep in progress:
@@ -91,27 +105,25 @@ class ADSolver:
                 for batch in indices.split(batch_size):
                     optimizer.zero_grad(set_to_none=True)
                     prediction = model.predict_intensity(batch.to(device))
-                    measured = values[batch // scan_width, batch % scan_width].to(prediction).clamp_min(0)
-                    if data.is_amplitude:
-                        target_intensity = measured.square()
-                        target_amplitude = measured
-                    else:
-                        target_intensity = measured
-                        target_amplitude = measured.sqrt()
-
-                    loss = self._loss(prediction, target_intensity)
-                    predicted_amplitude = prediction.detach().clamp_min(0).sqrt_()
-                    residual = predicted_amplitude - target_amplitude
-                    squared_error = squared_error + residual.square().sum()
+                    expected_shape = (len(batch), detector_height, detector_width)
+                    if prediction.shape != expected_shape:
+                        raise ValueError(
+                            f"Predicted intensities have shape {tuple(prediction.shape)}. "
+                            f"Expected {expected_shape} to match the measured detector pixels."
+                        )
+                    scan_y, scan_x = batch // scan_width, batch % scan_width
+                    # Tensor indexing yields a private batch that the loss can convert in place.
+                    loss, batch_squared_error = self._loss_and_squared_error(
+                        prediction, values[scan_y, scan_x].to(prediction).clamp_min_(0)
+                    )
+                    squared_error += batch_squared_error
                     loss.backward()
                     optimizer.step()
-                    if constrain_probe is not None:
-                        constrain_probe()
+                    apply_constraints(sweep, after_batch=True)
 
-                if constrain_object is not None:
-                    constrain_object()
-                if probe_normalization is not None and sweep in normalization_sweeps:
-                    probe_normalization.apply_(model.probe)
+                apply_constraints(sweep)
+                if probe_normalization is not None:
+                    probe_normalization.apply_(model.probe, sweep=sweep)
                 rmse = math.sqrt(squared_error.item() / values.numel())
                 history.append(rmse)
                 progress.set_postfix_str(f"Amplitude RMSE={rmse:.6g}", refresh=False)

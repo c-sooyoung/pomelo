@@ -15,33 +15,23 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset
 
 
+_FORMAT_ALIASES = {"h5": "hdf5", "torch": "pt"}
+
+
 class CBEDDataset(Dataset[torch.Tensor]):
-    """A 4D float32 CBED tensor indexed as individual diffraction patterns.
+    """A 4D float32 intensity tensor indexed as individual diffraction patterns.
 
     Data has shape ``(scan_y, scan_x, detector_y, detector_x)``. Experiment
     parameters are deliberately excluded from the dataset's attributes.
     Input is assumed to be 4D with no empty or singleton dimensions.
-
-    Input are intensities. Set ``amplitude=True`` to store their square
-    roots instead, clamping negative intensities to zero without modifying
-    the input. ``cbed`` and indexed patterns expose the stored values;
-    measurements, plots, and saved files use intensities in either mode.
     """
 
     # torch.Dataset essentials
-    def __init__(
-        self,
-        cbed: np.ndarray | torch.Tensor,
-        amplitude: bool = False,
-    ) -> None:
+    def __init__(self, cbed: np.ndarray | torch.Tensor) -> None:
         # Normalize NumPy byte order/dtype before crossing into PyTorch.
         if isinstance(cbed, np.ndarray):
             cbed = np.asarray(cbed, dtype=np.float32)
-        cbed = torch.as_tensor(cbed, dtype=torch.float32)
-        if amplitude:
-            cbed = cbed.clamp_min(0).sqrt_()
-        self.cbed = cbed
-        self.is_amplitude = amplitude
+        self.cbed = torch.as_tensor(cbed, dtype=torch.float32)
 
     def __len__(self) -> int:
         return self.cbed.shape[0] * self.cbed.shape[1]
@@ -60,10 +50,8 @@ class CBEDDataset(Dataset[torch.Tensor]):
         shape: Sequence[int] | None = None,
         dtype: DTypeLike = np.float32,
         offset: int = 0,
-        # class parameters
-        amplitude: bool = False,
     ) -> "CBEDDataset":
-        """Load a raw binary, HDF5, MATLAB, or PyTorch tensor file into memory.
+        """Load CBED intensities from a raw binary, HDF5, MATLAB, or PyTorch file.
 
         For ``format='raw'``, ``shape`` is required and describes the stored
         C-order array before permutation. ``dtype`` specifies its on-disk
@@ -77,16 +65,14 @@ class CBEDDataset(Dataset[torch.Tensor]):
 
         For ``format='pt'``, load a saved tensor onto the CPU using
         ``torch.load(weights_only=True)``. No key is needed.
+        The format names ``torch`` and ``h5`` alias ``pt`` and ``hdf5``.
 
         Use ``permute`` after loading if the source axes need reordering to
         ``(scan_y, scan_x, detector_y, detector_x)``.
-
-        Set ``amplitude=True`` to store the square root of the loaded
-        intensities, clamping negative values to zero. Files written by
-        ``save_as`` contain intensities regardless of the storage mode.
         """
         if format is None:
             format = Path(path).suffix[1:]
+        format = _FORMAT_ALIASES.get(format, format)
 
         if format == "raw":
             if shape is None:
@@ -106,26 +92,25 @@ class CBEDDataset(Dataset[torch.Tensor]):
         else:
             raise ValueError(f"unsupported file type: {format!r}")
 
-        return cls(data, amplitude=amplitude) # type: ignore
+        return cls(data)
 
-    def save_as(self, path: str, format: Literal["torch", "mat", "hdf5"], key: str = "cbed") -> None:
+    def save_as(
+        self, path: str, format: Literal["pt", "torch", "mat", "h5", "hdf5"], key: str = "cbed"
+    ) -> None:
         """Save intensities, preserving the current axis order and float32 dtype.
 
         TORCH files contain a detached CPU tensor. MAT/HDF5 files contain a
         numeric array at ``key`` (default 'cbed'); HDF5 keys may include group
         paths. Existing files are overwritten. The dataset is unchanged.
-        Amplitude storage is squared before saving, so files can be reloaded
-        in either storage mode without requiring representation metadata.
         """
-        if format not in ("torch", "mat", "hdf5"):
+        file_format = _FORMAT_ALIASES.get(format, format)
+        if file_format not in ("pt", "mat", "hdf5"):
             raise ValueError(f"unsupported file type: {format!r}")
         data = self.cbed.detach().cpu()
-        if self.is_amplitude:
-            data = data.square()
 
-        if format == "torch":
+        if file_format == "pt":
             torch.save(data.clone(memory_format=torch.contiguous_format), path)
-        elif format == "mat":
+        elif file_format == "mat":
             savemat(str(path), {key: data.numpy()}, appendmat=False)
         else:
             with h5py.File(path, "w") as handle:
@@ -140,33 +125,19 @@ class CBEDDataset(Dataset[torch.Tensor]):
         self.cbed.clamp_(min=0)
 
     # Microscopy-specific operations
-    def to_amplitude(self):
-        if self.is_amplitude:
-            print("Already stored as amplitude")
-        else:
-            self.cbed = self.cbed.clamp_min_(0).sqrt_()
-            self.is_amplitude = True
-
-    def to_intensity(self):
-        if self.is_amplitude:
-            self.cbed = self.cbed.square_()
-            self.is_amplitude = False
-        else:
-            print("Already stored as intensity")
-
+    @staticmethod
     def _sum_intensity(
-        self, values: torch.Tensor, dim: tuple[int, ...], power: int = 1
+        values: torch.Tensor, dim: tuple[int, ...], power: int = 1
     ) -> torch.Tensor:
-        exponent = 2 * power if self.is_amplitude else power
-        if exponent == 1:
+        if power == 1:
             total = values.sum(dim=dim)
         else:
             # Reduce powers without allocating another full diffraction tensor.
-            total = torch.linalg.vector_norm(values, ord=exponent, dim=dim).pow_(exponent)
+            total = torch.linalg.vector_norm(values, ord=power, dim=dim).pow_(power)
         if not torch.isfinite(total).all():
             # Retry in float64 in case a finite input overflowed the reduction.
             promoted = values.to(device="cpu", dtype=torch.float64, copy=True)
-            return promoted.pow_(exponent).sum(dim=dim)
+            return promoted.pow_(power).sum(dim=dim)
         return total
 
     def _mean_pattern(self) -> np.ndarray:
@@ -262,28 +233,29 @@ class CBEDDataset(Dataset[torch.Tensor]):
     def crop_cbed(self, shape: Sequence[int]) -> None:
         """Center-crop detector axes to (height, width), in place.
 
-        Target dimensions must not exceed the current dimensions. When an
-        odd number of pixels is removed, remove the extra from bottom/right.
+        Target dimensions must not exceed the current dimensions. Keep the
+        FFT origin at size // 2 on each axis.
         """
         height, width = shape
         old_height, old_width = self.cbed.shape[-2:]
         if height > old_height or width > old_width:
             raise ValueError("crop shape must not exceed the detector shape")
-        top, left = (old_height - height) // 2, (old_width - width) // 2
+        top, left = old_height // 2 - height // 2, old_width // 2 - width // 2
         self.cbed = self.cbed[..., top:top + height, left:left + width].clone()
 
     def pad_cbed(self, shape: Sequence[int]) -> None:
         """Zero-pad detector axes to (height, width), in place.
 
-        Target dimensions must be at least the current dimensions. When an
-        odd number of pixels is added, put the extra on bottom/right.
+        Target dimensions must be at least the current dimensions. Keep the
+        FFT origin at size // 2 on each axis.
         """
         height, width = shape
         old_height, old_width = self.cbed.shape[-2:]
         if height < old_height or width < old_width:
             raise ValueError("pad shape must not be smaller than the detector shape")
-        dy, dx = height - old_height, width - old_width
-        self.cbed = F.pad(self.cbed, (dx // 2, dx - dx // 2, dy // 2, dy - dy // 2))
+        top, left = height // 2 - old_height // 2, width // 2 - old_width // 2
+        bottom, right = height - old_height - top, width - old_width - left
+        self.cbed = F.pad(self.cbed, (left, right, top, bottom))
 
 
     # Visualization
@@ -316,8 +288,6 @@ class CBEDDataset(Dataset[torch.Tensor]):
             pattern = self._mean_pattern()
         else:
             pattern = self[idx].detach().cpu().numpy().astype(np.float64)
-            if self.is_amplitude:
-                np.square(pattern, out=pattern)
         norm = None
         if scale == "log":
             if not np.any(np.isfinite(pattern) & (pattern > 0)):

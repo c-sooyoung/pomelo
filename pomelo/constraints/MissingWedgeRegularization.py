@@ -1,11 +1,12 @@
 import math
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
 import torch
-from torch import nn
+
+from .Constraint import Constraint
 
 
-class MissingWedgeRegularization(nn.Module):
+class MissingWedgeRegularization(Constraint):
     """Fold_slice-style Fourier regularization of a weak-phase slice stack.
 
     The mask uses cycles per pixel along each axis. Phase is read directly
@@ -18,9 +19,11 @@ class MissingWedgeRegularization(nn.Module):
         object_shape: Sequence[int],
         beta: float,
         *,
+        sweeps: Iterable[int] | None,
         phase_weight: torch.Tensor | None = None,
+        after_batch: bool = False,
     ) -> None:
-        super().__init__()
+        super().__init__(sweeps=sweeps, after_batch=after_batch)
         depth, height, width = object_shape
         kz = torch.fft.fftfreq(depth)[:, None, None]
         ky = torch.fft.fftfreq(height)[:, None]
@@ -41,4 +44,5 @@ class MissingWedgeRegularization(nn.Module):
         phase_correction = filtered.imag - phase
         if self.phase_weight is not None:
             phase_correction = phase_correction * self.phase_weight.to(phase)
-        return object_field * (1 + amplitude_correction) * torch.exp(1j * phase_correction)
+        amplitude_scale = (1 + amplitude_correction).clamp_min(0)
+        return object_field * amplitude_scale * torch.exp(1j * phase_correction)

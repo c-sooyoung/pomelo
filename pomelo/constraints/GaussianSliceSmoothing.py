@@ -1,13 +1,22 @@
 import math
+from collections.abc import Iterable
 
 import torch
-from torch import nn
 from torch.nn import functional as F
 
+from .Constraint import Constraint
 
-class GaussianSliceSmoothing(nn.Module):
-    def __init__(self, sigma_slices: float, strength: float = 0.1) -> None:
-        super().__init__()
+
+class GaussianSliceSmoothing(Constraint):
+    def __init__(
+        self,
+        sigma_slices: float,
+        strength: float = 0.1,
+        *,
+        sweeps: Iterable[int] | None,
+        after_batch: bool = False,
+    ) -> None:
+        super().__init__(sweeps=sweeps, after_batch=after_batch)
         if sigma_slices <= 0:
             raise ValueError("sigma_slices must be positive")
         self.strength = strength

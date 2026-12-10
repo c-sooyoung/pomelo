@@ -5,7 +5,7 @@ from typing import Literal
 import torch
 
 # Keep the original utility import available for notebooks.
-from ..interactions import apply_object_to_probe_modes as apply_object_to_probe_modes
+from ..interactions.mixed_state import apply_object_to_probe_modes as apply_object_to_probe_modes
 from .fourier import centered_fft2, centered_ifft2
 
 
@@ -95,6 +95,19 @@ def _hermite_pupil_modes(pupil: torch.Tensor, num_modes: int) -> torch.Tensor:
     raise ValueError("the pupil does not support the requested number of orthogonal modes")
 
 
-def incoherent_intensity(waves: torch.Tensor) -> torch.Tensor:
-    """Sum detector intensities over the mode axis before (y, x)."""
-    return waves.abs().square().sum(dim=-3)
+def _apply_gain(values: torch.Tensor, gain: float | torch.Tensor | None) -> torch.Tensor:
+    if gain is None:
+        return values
+    return values * (gain.to(values) if isinstance(gain, torch.Tensor) else gain)
+
+
+def intensity(waves: torch.Tensor, *, gain: float | torch.Tensor | None = None) -> torch.Tensor:
+    """Read a single detector wave with an optional intensity gain."""
+    return _apply_gain(waves.abs().square(), gain)
+
+
+def incoherent_intensity(
+    waves: torch.Tensor, *, gain: float | torch.Tensor | None = None
+) -> torch.Tensor:
+    """Sum detector intensities over the mode axis before (y, x) and apply gain."""
+    return _apply_gain(waves.abs().square().sum(dim=-3), gain)

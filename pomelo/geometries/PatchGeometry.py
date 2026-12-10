@@ -12,6 +12,13 @@ def _field_tensor(field: torch.Tensor | nn.Module) -> torch.Tensor:
     return field() if isinstance(field, nn.Module) else field
 
 
+def _scale_patch(values: torch.Tensor, weights: torch.Tensor | None) -> torch.Tensor:
+    if weights is None:
+        return values
+    field_axes = (1,) * (values.ndim - weights.ndim)
+    return values * weights.to(values.real).reshape(*weights.shape, *field_axes)
+
+
 class PatchGeometry(nn.Module):
     patch_origins: torch.Tensor
     fractional_shifts: torch.Tensor
@@ -61,7 +68,7 @@ class PatchGeometry(nn.Module):
         pixel_size_angstrom: tuple[float, float],
         padding_angstrom: float = 0.0,
     ) -> tuple[torch.Tensor, float]:
-
+        """Sample a square ROI from a raster that spans two dimensions."""
         field = _field_tensor(object_field)
         sample_dtype = torch.float64 if field.real.dtype == torch.float64 else torch.float32
         origins = self.positions_px().to(device=field.device, dtype=sample_dtype).reshape(*scan_shape, 2)
@@ -74,6 +81,8 @@ class PatchGeometry(nn.Module):
         span_x = (centers_angstrom[:, -1] - centers_angstrom[:, 0]).mean(dim=0)
         perpendicular = torch.stack((span_x[1], -span_x[0]))
         signed_area = span_y @ perpendicular
+        if signed_area == 0:
+            raise ValueError("A square ROI requires a scan grid that spans two dimensions")
 
         scan_width = torch.linalg.vector_norm(span_x)
         axis_x = span_x / scan_width
@@ -106,11 +115,21 @@ class PatchGeometry(nn.Module):
         columns = origins[..., 1, None, None] + self._columns
         return rows, columns
 
+    def _object_samples(
+        self, idx: int | torch.Tensor, object_shape: Sequence[int]
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor | None], ...]:
+        rows, columns = self._patch_indices(idx)
+        return ((rows, columns, None),)
+
     def sample_object(self, object: torch.Tensor | nn.Module, idx: int | torch.Tensor) -> torch.Tensor:
         """Gather object patches with any slice or state axes preserved."""
-        rows, columns = self._patch_indices(idx)
-        spatial_first = _field_tensor(object).movedim((-2, -1), (0, 1))
-        patches = spatial_first[rows, columns]
+        field = _field_tensor(object)
+        samples = self._object_samples(idx, field.shape[-2:])
+        spatial_first = field.movedim((-2, -1), (0, 1))
+        rows, columns, weights = samples[0]
+        patches = _scale_patch(spatial_first[rows, columns], weights)
+        for row, column, weight in samples[1:]:
+            patches = patches + _scale_patch(spatial_first[row, column], weight)
         # The broadcast index shape has two spatial axes after any scan axis.
         spatial_start = rows.ndim - 2
         return patches.movedim((spatial_start, spatial_start + 1), (-2, -1))
@@ -140,10 +159,31 @@ class PatchGeometry(nn.Module):
 
     @torch.no_grad()
     def add_to_object_(
-        self, object: torch.Tensor | nn.Module, idx: int | torch.Tensor, delta: torch.Tensor
+        self,
+        object: torch.Tensor,
+        idx: int | torch.Tensor,
+        delta: torch.Tensor,
+        *,
+        average_overlaps: bool = False,
     ) -> None:
-        rows, columns = self._patch_indices(idx)
+        """Scatter patch corrections, optionally dividing by accumulated coverage."""
+        samples = self._object_samples(idx, object.shape[-2:])
+        rows, columns, _ = samples[0]
         spatial_start = rows.ndim - 2
         values = delta.movedim((-2, -1), (spatial_start, spatial_start + 1))
         spatial_first = object.movedim((-2, -1), (0, 1))
-        spatial_first.index_put_((rows, columns), values, accumulate=True)
+        coverage = None
+        if average_overlaps:
+            coverage = object.real.new_zeros(object.shape[-2:])
+            patch_shape = torch.broadcast_shapes(rows.shape, columns.shape)
+            for rows, columns, weights in samples:
+                contribution = coverage.new_ones(()) if weights is None else weights.to(coverage)
+                coverage.index_put_((rows, columns), contribution.expand(patch_shape), accumulate=True)
+            # Keep the adjoint's attenuation where a pixel has only fractional coverage.
+            coverage.clamp_min_(1)
+
+        for rows, columns, weights in samples:
+            if coverage is not None:
+                local_coverage = coverage[rows, columns]
+                weights = local_coverage.reciprocal() if weights is None else weights / local_coverage
+            spatial_first.index_put_((rows, columns), _scale_patch(values, weights), accumulate=True)

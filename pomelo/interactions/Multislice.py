@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
 
 import torch
 from torch import nn
@@ -25,6 +25,33 @@ class Multislice(nn.Module):
         incident_waves: list[torch.Tensor] = []
         exit_waves = self._propagate(patches, probes, incident_waves)
         return exit_waves, incident_waves
+
+    def backpropagate(
+        self, patches: torch.Tensor, exit_correction: torch.Tensor,
+    ) -> Iterator[tuple[int, torch.Tensor]]:
+        """Yield corrections after each multiplicative slice in reverse order."""
+        slices = patches.unbind(dim=-3)
+        correction = exit_correction
+        for layer in reversed(range(1, len(slices))):
+            yield layer, correction
+            incident_correction = self.slice_interaction(slices[layer].conj(), correction)
+            correction = self.interslice_propagator.adjoint(incident_correction)
+        yield 0, correction
+
+    def object_response(
+        self,
+        patches: torch.Tensor,
+        patch_updates: torch.Tensor,
+        incident_waves: Sequence[torch.Tensor],
+    ) -> torch.Tensor:
+        """Return the first-order exit-wave change from object patch updates."""
+        slices = patches.unbind(dim=-3)
+        updates = patch_updates.unbind(dim=-3)
+        response = self.slice_interaction(updates[0], incident_waves[0])
+        for patch, update, incident in zip(slices[1:], updates[1:], incident_waves[1:]):
+            response = self.slice_interaction(patch, self.interslice_propagator(response))
+            response = response + self.slice_interaction(update, incident)
+        return response
 
     def _propagate(
         self,

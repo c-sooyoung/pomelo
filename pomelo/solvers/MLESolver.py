@@ -20,9 +20,16 @@ class MLESolver(ADSolver):
         super().__init__(lr, object_lr, probe_lr, name, geometry_lr=geometry_lr)
         self.noise_model = noise_model
 
-    def _loss(self, prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        prediction = prediction.clamp_min(0)
+    def _loss_and_squared_error(
+        self, prediction: torch.Tensor, measured: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        predicted_intensity = prediction.clamp_min(0)
         epsilon = max(1e-8, torch.finfo(prediction.dtype).tiny)
         if self.noise_model == "poisson":
-            return poisson_nll_loss(prediction, target, log_input=False, eps=epsilon)
-        return mse_loss((prediction + epsilon).sqrt(), (target + epsilon).sqrt())
+            loss = poisson_nll_loss(predicted_intensity, measured, log_input=False, eps=epsilon)
+            target_amplitude = measured.sqrt()
+        else:
+            target_amplitude = measured.sqrt_()
+            predicted_amplitude = (predicted_intensity + epsilon).sqrt()
+            loss = mse_loss(predicted_amplitude, target_amplitude)
+        return loss, self._amplitude_squared_error(prediction, target_amplitude)
