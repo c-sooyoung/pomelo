@@ -10,6 +10,10 @@ def _trainable_field(field: torch.Tensor | nn.Module) -> nn.Parameter | nn.Modul
     return nn.Parameter(field)
 
 
+def _component_name(component: object) -> str:
+    return getattr(component, "__name__", type(component).__name__)
+
+
 class PtychoModel(nn.Module):
     """Compose object and probe fields with a geometry, interaction, and detector.
 
@@ -57,6 +61,51 @@ class PtychoModel(nn.Module):
         object_constraints, probe_constraints = state.pop("_field_constraints", ([], []))
         super().__setstate__(state)
         self.object.constraints, self.probe.constraints = object_constraints, probe_constraints
+
+    def summary(self) -> None:
+        """Print the model components and each field's constraints in application order."""
+        interaction = _component_name(self.interaction)
+        propagator = getattr(self.interaction, "interslice_propagator", None)
+        if propagator is not None:
+            interaction += f" ({_component_name(propagator)} interslice propagator)"
+        lines = [
+            type(self).__name__,
+            f"  Geometry  {_component_name(self.geometry)}",
+            f"  Interaction  {interaction}",
+            f"  Detector  {_component_name(self.detector)}",
+        ]
+
+        for label, field in (("Object", self.object), ("Probe", self.probe)):
+            description = _component_name(field)
+            if isinstance(field, torch.Tensor):
+                description += f" {tuple(field.shape)} ({field.dtype}, {field.device})"
+            lines.append(f"  {label}  {description}")
+            if not field.constraints:
+                lines.append("    Constraints  none")
+                continue
+
+            lines.append("    Constraints")
+            for constraint in field.constraints:
+                name = _component_name(constraint)
+                operation = getattr(constraint, "constraint", None)
+                if operation is not None:
+                    name += f"({_component_name(operation)})"
+                if not (hasattr(constraint, "sweeps") and hasattr(constraint, "after_batch")):
+                    lines.append(f"      {name}")
+                    continue
+                sweeps = constraint.sweeps
+                if sweeps is None:
+                    schedule = "all"
+                elif isinstance(sweeps, range):
+                    schedule = str(sweeps)
+                else:
+                    schedule = str(sorted(sweeps))
+                timing = "after each batch" if constraint.after_batch else "at sweep end"
+                lines.append(f"      {name} (sweeps={schedule}, {timing})")
+
+        if self.object.constraints or self.probe.constraints:
+            lines.append("  Sweep 0 runs before fitting.")
+        print("\n".join(lines))
 
     def view(self, idx: int | torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         patches = self.geometry.sample_object(self.object, idx)
